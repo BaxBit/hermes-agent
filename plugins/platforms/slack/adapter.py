@@ -275,6 +275,172 @@ def _serialize_slack_blocks_for_agent(blocks: list, max_chars: int = 6000) -> st
     return f"[Slack Block Kit payload for this message]\n```json\n{payload}\n```"
 
 
+def _extract_display_text_from_slack_blocks(blocks: list) -> str:
+    """Extract readable text from *non*-rich_text Block Kit blocks.
+
+    ``_extract_text_from_slack_blocks`` only walks ``rich_text`` blocks (what
+    the human composer produces). Bots and monitoring integrations (Sentry,
+    Datadog, GitHub, custom webhooks, cron summaries) post their payload as
+    ``section``/``header``/``context`` blocks with an *empty* top-level
+    ``text`` field. Without this, those messages contribute nothing to thread
+    context. ``rich_text`` blocks are delegated to the existing helper so the
+    two can be combined without double-counting.
+    """
+    if not blocks:
+        return ""
+
+    def _text_of(obj: Any) -> str:
+        """Resolve a Block Kit text/composition object to a plain string."""
+        if not isinstance(obj, dict):
+            return ""
+        t = obj.get("text")
+        if isinstance(t, str):
+            return t
+        if isinstance(t, dict):
+            inner = t.get("text")
+            return inner if isinstance(inner, str) else ""
+        return ""
+
+    lines: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type", "")
+        if btype == "header":
+            t = _text_of(block)
+            if t:
+                lines.append(t)
+        elif btype == "section":
+            t = _text_of(block)
+            if t:
+                lines.append(t)
+            for field in block.get("fields", []) or []:
+                if isinstance(field, dict) and isinstance(field.get("text"), str):
+                    ft = field["text"]
+                    if ft:
+                        lines.append(ft)
+        elif btype == "context":
+            ctx_parts: list[str] = []
+            for el in block.get("elements", []) or []:
+                if isinstance(el, dict) and isinstance(el.get("text"), str):
+                    et = el["text"]
+                    if et:
+                        ctx_parts.append(et)
+            if ctx_parts:
+                lines.append(" ".join(ctx_parts))
+
+    return "\n".join(ln.strip() for ln in lines if ln and ln.strip())
+
+
+def _extract_text_from_slack_attachments(
+    attachments: list, existing_text: str = ""
+) -> str:
+    """Render Slack message ``attachments`` (link unfurls, rich previews, and
+    legacy attachment-based bot posts) to readable text.
+
+    Factored out of the inbound-message handler so that thread-context
+    reconstruction flattens attachments exactly the way live messages do.
+    ``existing_text`` is used only for de-duplication (skip a section already
+    present in the message body). Returns the joined attachment text, possibly
+    empty.
+    """
+    if not attachments:
+        return ""
+    att_parts: list[str] = []
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        # Skip message-type attachments (e.g. our own bot messages unfurled)
+        # to avoid echoing content back into context.
+        if att.get("is_msg_unfurl"):
+            continue
+        att_title = att.get("title", "")
+        att_url = att.get("title_link", "") or att.get("from_url", "")
+        att_text = att.get("text", "")
+        att_footer = att.get("footer", "")
+        att_fallback = att.get("fallback", "")
+
+        if att_title and att_url:
+            header = f"📎 [{att_title}]({att_url})"
+        elif att_title:
+            header = f"📎 {att_title}"
+        elif att_url:
+            header = f"📎 {att_url}"
+        else:
+            header = None
+
+        # Prefer preview text, fall back to fallback description.
+        body = att_text or att_fallback or ""
+        if body:
+            body = body.strip()
+            if len(body) > 500:
+                body = body[:497] + "..."
+
+        if header and body:
+            section = f"{header}\n   {body}"
+        elif header:
+            section = header
+        elif body:
+            section = f"📎 {body}"
+        else:
+            continue
+
+        # Deduplicate only when the fully rendered section is already present
+        # in the message body (the shared URL often already appears there).
+        if existing_text and section in existing_text:
+            continue
+
+        if att_footer:
+            section = f"{section}\n   _{att_footer}_"
+
+        att_parts.append(section)
+
+    return "\n\n".join(att_parts)
+
+
+def _flatten_slack_message_for_context(msg: dict) -> str:
+    """Best-effort readable text for a single Slack message when reconstructing
+    thread context.
+
+    Combines the plain ``text`` field with Block Kit content (rich_text plus
+    section/header/context blocks) and attachment/link-unfurl previews. Bots and
+    monitoring integrations frequently carry their *entire* payload in
+    ``blocks``/``attachments`` with an empty ``text`` field — without flattening
+    those, the message (often the thread's source/parent) is silently dropped
+    from context. Mirrors how live inbound messages are flattened so the agent
+    sees the same content whether a message arrives live or is reconstructed.
+    """
+    if not isinstance(msg, dict):
+        return ""
+    text = (msg.get("text") or "").strip()
+
+    blocks = msg.get("blocks") or []
+    if blocks:
+        rich = _extract_text_from_slack_blocks(blocks).strip()
+        if rich and rich not in text:
+            text = (text + "\n" + rich).strip()
+        display = _extract_display_text_from_slack_blocks(blocks).strip()
+        if display and display not in text:
+            text = (text + "\n" + display).strip()
+        # Last resort for exotic block types (image/actions/divider) that carry
+        # no extractable prose: fall back to the redacted JSON view so nothing
+        # is lost — but only when we found no readable text above, to keep
+        # multi-message thread context from ballooning.
+        if not text:
+            payload = _serialize_slack_blocks_for_agent(blocks, max_chars=1500)
+            if payload:
+                text = payload.strip()
+
+    attachments = msg.get("attachments") or []
+    att_text = _extract_text_from_slack_attachments(
+        attachments, existing_text=text
+    ).strip()
+    if att_text:
+        text = (text + "\n\n" + att_text).strip()
+
+    return text.strip()
+
+
 def _apply_slack_proxy(client: Any, proxy_url: Optional[str]) -> None:
     """Apply a resolved proxy to a Slack SDK client or clear it explicitly."""
     if hasattr(client, "proxy"):
@@ -478,6 +644,16 @@ class SlackAdapter(BasePlatformAdapter):
         # Cache for _fetch_thread_context results: cache_key → _ThreadContextCache
         self._thread_context_cache: Dict[str, _ThreadContextCache] = {}
         self._THREAD_CACHE_TTL = 60.0
+        # Full-thread fetch bounds. When the bot is added to a thread we walk
+        # the whole thread (paginating conversations.replies) so it always sees
+        # the source/parent message plus the most-recent context — not just the
+        # oldest page. _RENDER_MAX caps how many messages are injected: the
+        # parent is always kept and the newest (RENDER_MAX-1) replies are kept,
+        # with an omission marker in between so long monitoring threads don't
+        # blow up the prompt.
+        self._THREAD_FETCH_HARD_CAP = 500
+        self._THREAD_FETCH_MAX_PAGES = 6
+        self._THREAD_CONTEXT_RENDER_MAX = 50
         # Track message IDs that should get reaction lifecycle (DMs / @mentions).
         self._reacting_message_ids: set = set()
         # Track active Assistant statuses by (team_id, channel_id, thread_ts)
@@ -3190,63 +3366,14 @@ class SlackAdapter(BasePlatformAdapter):
         # Without reading these, the agent never sees shared link previews.
         slack_attachments = event.get("attachments") or []
         if slack_attachments:
-            att_parts: list[str] = []
-            for att in slack_attachments:
-                att_title = att.get("title", "")
-                att_url = att.get("title_link", "") or att.get("from_url", "")
-                att_text = att.get("text", "")
-                att_footer = att.get("footer", "")
-                att_fallback = att.get("fallback", "")
-
-                # Skip message-type attachments (e.g. Slack bot messages with
-                # is_msg_unfurl) to avoid echoing our own content.
-                if att.get("is_msg_unfurl"):
-                    continue
-
-                # Build a readable representation.
-                if att_title and att_url:
-                    header = f"📎 [{att_title}]({att_url})"
-                elif att_title:
-                    header = f"📎 {att_title}"
-                elif att_url:
-                    header = f"📎 {att_url}"
-                else:
-                    header = None
-
-                # Prefer preview text, fall back to fallback description.
-                body = att_text or att_fallback or ""
-                if body:
-                    body = body.strip()
-                    if len(body) > 500:
-                        body = body[:497] + "..."
-
-                if header and body:
-                    section = f"{header}\n   {body}"
-                elif header:
-                    section = header
-                elif body:
-                    section = f"📎 {body}"
-                else:
-                    continue
-
-                # Deduplicate only when the fully rendered section is already
-                # present. The shared URL often already appears in the user's
-                # message text, and skipping on URL/title alone would hide the
-                # preview body we actually want the agent to see.
-                if section in text:
-                    continue
-
-                if att_footer:
-                    section = f"{section}\n   _{att_footer}_"
-
-                att_parts.append(section)
-
-            if att_parts:
-                attachment_text = "\n\n".join(att_parts)
+            attachment_text = _extract_text_from_slack_attachments(
+                slack_attachments, existing_text=text
+            )
+            if attachment_text:
                 text = (text.strip() + "\n\n" + attachment_text).strip()
                 logger.debug(
-                    "Slack: appended %d link unfurl(s) to message text",
-                    len(att_parts),
+                    "Slack: appended link unfurl(s) to message text (%d chars)",
+                    len(attachment_text),
                 )
 
         channel_id = event.get("channel", "")
@@ -4277,13 +4404,85 @@ class SlackAdapter(BasePlatformAdapter):
 
     # ----- Thread context fetching -----
 
+    async def _fetch_thread_messages(
+        self, channel_id: str, thread_ts: str, team_id: str = ""
+    ) -> list:
+        """Walk an entire Slack thread via ``conversations.replies``.
+
+        Paginates until the thread is exhausted (``has_more``/``next_cursor``)
+        or a safety cap (``_THREAD_FETCH_HARD_CAP`` messages /
+        ``_THREAD_FETCH_MAX_PAGES`` pages) is hit, so the bot sees the source
+        message *and* the most-recent replies rather than only the oldest page.
+        Returns messages oldest-first (parent at index 0), de-duplicated by
+        ``ts``. Rate-limit (429) responses are retried with backoff.
+
+        Raises on non-rate-limit API errors — the caller wraps this in a
+        try/except and treats failures as "no thread context".
+        """
+        client = self._get_client(channel_id, team_id=team_id)
+        messages: list = []
+        seen_ts: set = set()
+        cursor = ""
+        for _page in range(self._THREAD_FETCH_MAX_PAGES):
+            result = None
+            for attempt in range(3):
+                try:
+                    kwargs = {
+                        "channel": channel_id,
+                        "ts": thread_ts,
+                        "limit": 100,
+                        "inclusive": True,
+                    }
+                    if cursor:
+                        kwargs["cursor"] = cursor
+                    result = await client.conversations_replies(**kwargs)
+                    break
+                except Exception as exc:
+                    err_str = str(exc).lower()
+                    is_rate_limit = (
+                        "ratelimited" in err_str
+                        or "429" in err_str
+                        or "rate_limited" in err_str
+                    )
+                    if is_rate_limit and attempt < 2:
+                        retry_after = 1.0 * (2**attempt)  # 1s, 2s
+                        logger.warning(
+                            "[Slack] conversations.replies rate limited; "
+                            "retrying in %.1fs (attempt %d/3)",
+                            retry_after,
+                            attempt + 1,
+                        )
+                        await asyncio.sleep(retry_after)
+                        continue
+                    raise
+
+            if result is None:
+                break
+
+            batch = result.get("messages", []) or []
+            for m in batch:
+                mts = m.get("ts", "")
+                if mts and mts in seen_ts:
+                    continue
+                if mts:
+                    seen_ts.add(mts)
+                messages.append(m)
+
+            if len(messages) >= self._THREAD_FETCH_HARD_CAP:
+                break
+            cursor = (result.get("response_metadata") or {}).get("next_cursor") or ""
+            if not result.get("has_more") or not cursor:
+                break
+
+        return messages
+
     async def _fetch_thread_context(
         self,
         channel_id: str,
         thread_ts: str,
         current_ts: str,
         team_id: str = "",
-        limit: int = 30,
+        limit: Optional[int] = None,
     ) -> str:
         """Fetch recent thread messages to provide context when the bot is
         mentioned mid-thread for the first time.
@@ -4307,48 +4506,30 @@ class SlackAdapter(BasePlatformAdapter):
             return cached.content
 
         try:
-            client = self._get_client(channel_id, team_id=team_id)
-
-            # Retry with exponential backoff for Tier-3 rate limits (429).
-            result = None
-            for attempt in range(3):
-                try:
-                    result = await client.conversations_replies(
-                        channel=channel_id,
-                        ts=thread_ts,
-                        limit=limit + 1,  # +1 because it includes the current message
-                        inclusive=True,
-                    )
-                    break
-                except Exception as exc:
-                    # Check for rate-limit error from slack_sdk
-                    err_str = str(exc).lower()
-                    is_rate_limit = (
-                        "ratelimited" in err_str
-                        or "429" in err_str
-                        or "rate_limited" in err_str
-                    )
-                    if is_rate_limit and attempt < 2:
-                        retry_after = 1.0 * (2**attempt)  # 1s, 2s
-                        logger.warning(
-                            "[Slack] conversations.replies rate limited; retrying in %.1fs (attempt %d/3)",
-                            retry_after,
-                            attempt + 1,
-                        )
-                        await asyncio.sleep(retry_after)
-                        continue
-                    raise
-
-            if result is None:
-                return ""
-
-            messages = result.get("messages", [])
+            messages = await self._fetch_thread_messages(
+                channel_id, thread_ts, team_id=team_id
+            )
             if not messages:
                 return ""
+
+            # Window very long threads: always keep the parent (index 0, the
+            # source message) plus the most-recent (render_max - 1) messages,
+            # so both the origin and the latest context survive without
+            # ballooning the prompt.
+            render_max = (
+                limit if limit is not None else self._THREAD_CONTEXT_RENDER_MAX
+            )
+            omitted_between = 0
+            if render_max and len(messages) > render_max:
+                parent_msg = messages[0]
+                tail = messages[-(render_max - 1):] if render_max > 1 else []
+                omitted_between = len(messages) - 1 - len(tail)
+                messages = [parent_msg] + tail
 
             bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
             context_parts = []
             parent_text = ""
+            parent_part_index = None
             for msg in messages:
                 msg_ts = msg.get("ts", "")
                 # Exclude the current triggering message — it will be delivered
@@ -4379,13 +4560,19 @@ class SlackAdapter(BasePlatformAdapter):
                 ):
                     continue
 
-                msg_text = msg.get("text", "").strip()
+                # Flatten text + blocks + attachments so bot/monitoring posts
+                # that carry their payload in blocks/attachments (empty top-level
+                # ``text``) are represented instead of silently dropped — this is
+                # what previously lost the source message that began the thread.
+                msg_text = _flatten_slack_message_for_context(msg)
                 if not msg_text:
                     continue
 
                 # Strip bot mentions from context messages
                 if bot_uid:
                     msg_text = msg_text.replace(f"<@{bot_uid}>", "").strip()
+                if not msg_text:
+                    continue
 
                 prefix = "[thread parent] " if is_parent else ""
                 display_user = msg_user or "unknown"
@@ -4411,6 +4598,21 @@ class SlackAdapter(BasePlatformAdapter):
                 context_parts.append(f"{prefix}{trust_tag}{name}: {msg_text}")
                 if is_parent:
                     parent_text = msg_text
+                    parent_part_index = len(context_parts) - 1
+
+            # For windowed long threads, note the gap right after the parent so
+            # the agent knows the source message and recent replies are shown
+            # but some middle replies were elided.
+            if omitted_between > 0 and context_parts:
+                marker = (
+                    f"[… {omitted_between} earlier "
+                    f"repl{'y' if omitted_between == 1 else 'ies'} "
+                    "in this thread omitted for length …]"
+                )
+                insert_at = (
+                    parent_part_index + 1 if parent_part_index is not None else 0
+                )
+                context_parts.insert(insert_at, marker)
 
             content = ""
             if context_parts:
@@ -4484,7 +4686,9 @@ class SlackAdapter(BasePlatformAdapter):
             if parent.get("ts", "") != thread_ts:
                 return ""
             bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
-            text = (parent.get("text") or "").strip()
+            # Flatten blocks/attachments so a monitoring/bot parent posted with
+            # an empty top-level ``text`` still yields usable parent text.
+            text = _flatten_slack_message_for_context(parent)
             if bot_uid:
                 text = text.replace(f"<@{bot_uid}>", "").strip()
             return text

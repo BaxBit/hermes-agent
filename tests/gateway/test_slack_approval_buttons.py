@@ -674,6 +674,261 @@ class TestSlackThreadContext:
         # No additional API call
         assert mock_client.conversations_replies.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_block_only_monitoring_parent_included(self):
+        """A monitoring/bot parent that carries its payload in section blocks
+        with an EMPTY top-level ``text`` field must still appear in context.
+
+        Regression for: "when added to a thread in monitoring channels, the
+        bot doesn't get the source message that began the thread." Those
+        alert posts (Sentry/Datadog/GitHub/webhooks) put content in blocks,
+        not ``text``, so the parent was silently dropped."""
+        adapter = _make_adapter()
+        mock_client = adapter._team_clients["T1"]
+        mock_client.conversations_replies = AsyncMock(return_value={
+            "messages": [
+                {
+                    "ts": "1000.0",
+                    "bot_id": "B_MON",
+                    "subtype": "bot_message",
+                    "username": "Datadog",
+                    "text": "",  # empty — payload lives in blocks
+                    "blocks": [
+                        {"type": "header",
+                         "text": {"type": "plain_text", "text": "🚨 High CPU"}},
+                        {"type": "section",
+                         "text": {"type": "mrkdwn",
+                                  "text": "host *web-01* CPU at 97%"}},
+                        {"type": "section", "fields": [
+                            {"type": "mrkdwn", "text": "*Env:* prod"},
+                            {"type": "mrkdwn", "text": "*Region:* us-east-1"},
+                        ]},
+                    ],
+                },
+                {"ts": "1000.1", "user": "U1", "text": "<@U_BOT> is this real?"},
+            ]
+        })
+        adapter._user_name_cache = {("T1", "U1"): "Alice"}
+
+        context = await adapter._fetch_thread_context(
+            channel_id="C1", thread_ts="1000.0", current_ts="1000.1", team_id="T1"
+        )
+
+        assert "[thread parent]" in context
+        assert "High CPU" in context
+        assert "host *web-01* CPU at 97%" in context
+        assert "*Env:* prod" in context
+        assert "us-east-1" in context
+
+    @pytest.mark.asyncio
+    async def test_attachment_only_parent_included(self):
+        """A parent whose content lives in legacy ``attachments`` (empty
+        ``text``) must still be flattened into context."""
+        adapter = _make_adapter()
+        mock_client = adapter._team_clients["T1"]
+        mock_client.conversations_replies = AsyncMock(return_value={
+            "messages": [
+                {
+                    "ts": "1000.0",
+                    "bot_id": "B_MON",
+                    "text": "",
+                    "attachments": [
+                        {"title": "Deploy failed",
+                         "text": "service api exited with code 1",
+                         "fallback": "Deploy failed"},
+                    ],
+                },
+                {"ts": "1000.1", "user": "U1", "text": "what happened?"},
+            ]
+        })
+        adapter._user_name_cache = {("T1", "U1"): "Alice"}
+
+        context = await adapter._fetch_thread_context(
+            channel_id="C1", thread_ts="1000.0", current_ts="1000.1", team_id="T1"
+        )
+
+        assert "[thread parent]" in context
+        assert "Deploy failed" in context
+        assert "service api exited with code 1" in context
+
+    @pytest.mark.asyncio
+    async def test_paginates_full_thread(self):
+        """conversations.replies is paginated (has_more/next_cursor) so the
+        bot sees the whole thread, not just the first page."""
+        adapter = _make_adapter()
+        mock_client = adapter._team_clients["T1"]
+        page1 = {
+            "messages": [
+                {"ts": "1000.0", "user": "U1", "text": "PARENT"},
+                {"ts": "1000.1", "user": "U1", "text": "first-page-reply"},
+            ],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "CURSOR2"},
+        }
+        page2 = {
+            "messages": [
+                {"ts": "1000.2", "user": "U1", "text": "second-page-reply"},
+            ],
+            "has_more": False,
+            "response_metadata": {"next_cursor": ""},
+        }
+        mock_client.conversations_replies = AsyncMock(side_effect=[page1, page2])
+        adapter._user_name_cache = {("T1", "U1"): "Alice"}
+
+        context = await adapter._fetch_thread_context(
+            channel_id="C1", thread_ts="1000.0", current_ts="9999.9", team_id="T1"
+        )
+
+        assert mock_client.conversations_replies.await_count == 2
+        assert "PARENT" in context
+        assert "first-page-reply" in context
+        assert "second-page-reply" in context
+
+    @pytest.mark.asyncio
+    async def test_windows_long_thread_keeps_parent_and_recent(self):
+        """On a very long thread the parent (source message) and the most
+        recent replies are kept, with an omission marker for the middle."""
+        adapter = _make_adapter()
+        mock_client = adapter._team_clients["T1"]
+        msgs = [{"ts": "1000.0", "user": "U1", "text": "PARENT"}]
+        for i in range(1, 60):
+            msgs.append({"ts": f"1000.{i}", "user": "U1", "text": f"reply{i}"})
+        mock_client.conversations_replies = AsyncMock(return_value={"messages": msgs})
+        adapter._user_name_cache = {("T1", "U1"): "Alice"}
+
+        context = await adapter._fetch_thread_context(
+            channel_id="C1", thread_ts="1000.0", current_ts="9999.9",
+            team_id="T1", limit=50,
+        )
+
+        # Parent always kept.
+        assert "[thread parent] Alice: PARENT" in context
+        # Most-recent replies kept (window = parent + last 49: reply11..reply59).
+        assert "reply59\n" in context
+        assert "reply11\n" in context
+        # Oldest-middle replies windowed out (reply1..reply10). "reply9" has no
+        # kept superstring, so a bare-substring check is safe here.
+        assert "reply9\n" not in context
+        # 10 replies omitted (60 total - parent - 49 kept).
+        assert "10 earlier replies in this thread omitted" in context
+        # Omission marker present, ordered right after the parent.
+        assert "omitted for length" in context
+        parent_idx = context.index("PARENT")
+        marker_idx = context.index("omitted for length")
+        recent_idx = context.index("reply59")
+        assert parent_idx < marker_idx < recent_idx
+
+    @pytest.mark.asyncio
+    async def test_fetch_thread_parent_text_flattens_blocks(self):
+        """_fetch_thread_parent_text must flatten a block-only parent so
+        reply_to_text is populated for monitoring alerts."""
+        adapter = _make_adapter()
+        mock_client = adapter._team_clients["T1"]
+        mock_client.conversations_replies = AsyncMock(return_value={
+            "messages": [
+                {
+                    "ts": "1000.0",
+                    "bot_id": "B_MON",
+                    "text": "",
+                    "blocks": [
+                        {"type": "section",
+                         "text": {"type": "mrkdwn", "text": "Alert: disk 95%"}},
+                    ],
+                },
+            ]
+        })
+
+        parent = await adapter._fetch_thread_parent_text(
+            channel_id="C1", thread_ts="1000.0", team_id="T1"
+        )
+        assert "Alert: disk 95%" in parent
+
+
+# ===========================================================================
+# Slack message flattening helpers (text + blocks + attachments)
+# ===========================================================================
+
+from plugins.platforms.slack.adapter import (  # noqa: E402
+    _flatten_slack_message_for_context,
+    _extract_display_text_from_slack_blocks,
+    _extract_text_from_slack_attachments,
+)
+
+
+class TestSlackMessageFlattening:
+    """Unit tests for the shared message-flattening helpers."""
+
+    def test_display_text_from_section_header_context(self):
+        blocks = [
+            {"type": "header",
+             "text": {"type": "plain_text", "text": "Title"}},
+            {"type": "section",
+             "text": {"type": "mrkdwn", "text": "Body line"}},
+            {"type": "section", "fields": [
+                {"type": "mrkdwn", "text": "*k1:* v1"},
+                {"type": "mrkdwn", "text": "*k2:* v2"},
+            ]},
+            {"type": "context", "elements": [
+                {"type": "mrkdwn", "text": "footer note"},
+            ]},
+            {"type": "divider"},  # no text — must not crash
+        ]
+        out = _extract_display_text_from_slack_blocks(blocks)
+        assert "Title" in out
+        assert "Body line" in out
+        assert "*k1:* v1" in out
+        assert "footer note" in out
+
+    def test_display_text_empty_for_no_blocks(self):
+        assert _extract_display_text_from_slack_blocks([]) == ""
+        assert _extract_display_text_from_slack_blocks(None) == ""
+
+    def test_attachments_render_and_dedupe(self):
+        atts = [
+            {"title": "T", "title_link": "https://x", "text": "body"},
+            {"is_msg_unfurl": True, "text": "should be skipped"},
+        ]
+        out = _extract_text_from_slack_attachments(atts)
+        assert "T" in out and "body" in out
+        assert "should be skipped" not in out
+        # Dedup: a section already present in existing_text is dropped.
+        dupe = _extract_text_from_slack_attachments(atts, existing_text=out)
+        assert dupe == ""
+
+    def test_flatten_combines_text_blocks_attachments(self):
+        msg = {
+            "text": "plain part",
+            "blocks": [
+                {"type": "section",
+                 "text": {"type": "mrkdwn", "text": "block part"}},
+            ],
+            "attachments": [
+                {"title": "att title", "text": "att body"},
+            ],
+        }
+        out = _flatten_slack_message_for_context(msg)
+        assert "plain part" in out
+        assert "block part" in out
+        assert "att title" in out and "att body" in out
+
+    def test_flatten_empty_message_returns_empty(self):
+        assert _flatten_slack_message_for_context({"text": ""}) == ""
+        assert _flatten_slack_message_for_context({}) == ""
+        assert _flatten_slack_message_for_context(None) == ""
+
+    def test_flatten_falls_back_to_json_for_exotic_blocks(self):
+        """Blocks with no extractable prose (e.g. an image block) fall back to
+        the redacted JSON view so the message is never fully dropped."""
+        msg = {
+            "text": "",
+            "blocks": [
+                {"type": "image", "image_url": "https://x/y.png",
+                 "alt_text": "chart"},
+            ],
+        }
+        out = _flatten_slack_message_for_context(msg)
+        assert out != ""
+
 
 # ===========================================================================
 # _has_active_session_for_thread — session key fix (#5833)
