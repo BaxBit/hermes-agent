@@ -654,6 +654,11 @@ class SlackAdapter(BasePlatformAdapter):
         self._THREAD_FETCH_HARD_CAP = 500
         self._THREAD_FETCH_MAX_PAGES = 6
         self._THREAD_CONTEXT_RENDER_MAX = 50
+        # Cache of channel_id → channel name (conversations.info) used by the
+        # monitored-bot-channel suffix matcher. Names are stable enough to
+        # cache for the adapter's lifetime; a rename just means the next
+        # gateway restart re-resolves it.
+        self._channel_name_cache: Dict[str, str] = {}
         # Track message IDs that should get reaction lifecycle (DMs / @mentions).
         self._reacting_message_ids: set = set()
         # Track active Assistant statuses by (team_id, channel_id, thread_ts)
@@ -3286,22 +3291,40 @@ class SlackAdapter(BasePlatformAdapter):
         #   "none"     — ignore all bot messages (default, backward-compatible)
         #   "mentions" — accept bot messages only when they @mention us
         #   "all"      — accept all bot messages (except our own)
+        # Independent of the mode above, an allowlisted monitoring bot
+        # (monitor_bot_ids / monitor_bot_names) posting in a channel whose
+        # name matches monitor_channel_suffixes is always accepted — that is
+        # the alert-ingestion path (e.g. platform health bots in *-dev/
+        # *-staging/*-prod channels).
+        is_monitored_bot = False
         if event.get("bot_id") or event.get("subtype") == "bot_message":
-            allow_bots = self.config.extra.get("allow_bots", "")
-            if not allow_bots:
-                allow_bots = os.getenv("SLACK_ALLOW_BOTS", "none")
-            allow_bots = str(allow_bots).lower().strip()
-            if allow_bots == "none":
-                return
-            elif allow_bots == "mentions":
-                text_check = event.get("text", "")
-                if self._bot_user_id and f"<@{self._bot_user_id}>" not in text_check:
-                    return
-            # "all" falls through to process the message
-            # Always ignore our own messages to prevent echo loops
+            # Always ignore our own messages to prevent echo loops.
             msg_user = event.get("user", "")
             if msg_user and self._bot_user_id and msg_user == self._bot_user_id:
                 return
+            is_monitored_bot = await self._is_monitored_bot_event(event)
+            if is_monitored_bot:
+                logger.info(
+                    "[Slack] Monitored bot post accepted: channel=%s bot=%s ts=%s",
+                    event.get("channel", ""),
+                    event.get("bot_id", "") or event.get("username", ""),
+                    event.get("ts", ""),
+                )
+            else:
+                allow_bots = self.config.extra.get("allow_bots", "")
+                if not allow_bots:
+                    allow_bots = os.getenv("SLACK_ALLOW_BOTS", "none")
+                allow_bots = str(allow_bots).lower().strip()
+                if allow_bots == "none":
+                    return
+                elif allow_bots == "mentions":
+                    text_check = event.get("text", "")
+                    if (
+                        self._bot_user_id
+                        and f"<@{self._bot_user_id}>" not in text_check
+                    ):
+                        return
+                # "all" falls through to process the message
 
         # Ignore message edits and deletions
         subtype = event.get("subtype")
@@ -3485,6 +3508,8 @@ class SlackAdapter(BasePlatformAdapter):
 
             if channel_id in self._slack_free_response_channels():
                 pass  # Free-response channel — always process
+            elif is_monitored_bot:
+                pass  # Allowlisted monitoring-bot post in a monitored channel
             elif not self._slack_require_mention():
                 pass  # Mention requirement disabled globally for Slack
             elif self._slack_strict_mention() and not is_mentioned:
@@ -3844,6 +3869,11 @@ class SlackAdapter(BasePlatformAdapter):
             channel_id,
             None,
         )
+        if _channel_prompt is None and is_monitored_bot:
+            # Monitored-bot alerts get a default operating prompt so the
+            # response policy follows the channel *pattern* (suffix match)
+            # instead of requiring a channel_prompts entry per channel ID.
+            _channel_prompt = self._slack_monitor_prompt() or None
         _auto_skill = resolve_channel_skills(
             self.config.extra,
             channel_id,
@@ -5026,6 +5056,110 @@ class SlackAdapter(BasePlatformAdapter):
             return {part.strip() for part in raw.split(",") if part.strip()}
         return set()
 
+    def _slack_monitor_csv(self, key: str, env_var: str) -> set:
+        """Parse a comma-separated / list config value shared by the
+        monitored-bot settings. config.extra wins over the env var (matching
+        the other _slack_* helpers)."""
+        raw = self.config.extra.get(key)
+        if raw is None:
+            raw = os.getenv(env_var, "")
+        if isinstance(raw, list):
+            return {str(part).strip() for part in raw if str(part).strip()}
+        s = str(raw).strip() if raw is not None else ""
+        if s:
+            return {part.strip() for part in s.split(",") if part.strip()}
+        return set()
+
+    def _slack_monitor_bot_ids(self) -> set:
+        """Slack ``bot_id``s (B…) whose posts are ingested in monitored
+        channels regardless of the allow_bots mode."""
+        return self._slack_monitor_csv("monitor_bot_ids", "SLACK_MONITOR_BOT_IDS")
+
+    def _slack_monitor_bot_names(self) -> set:
+        """Case-insensitive substrings matched against the posting bot's
+        ``bot_profile.name`` / ``username`` (fallback when the bot_id is not
+        known in advance, e.g. per-workspace webhook bot IDs)."""
+        return {
+            n.lower()
+            for n in self._slack_monitor_csv(
+                "monitor_bot_names", "SLACK_MONITOR_BOT_NAMES"
+            )
+        }
+
+    def _slack_monitor_channel_suffixes(self) -> tuple:
+        """Channel-name suffixes (e.g. ``-dev,-staging,-prod``) that opt a
+        channel into monitored-bot ingestion. Empty tuple disables the
+        feature entirely."""
+        return tuple(
+            s.lower()
+            for s in self._slack_monitor_csv(
+                "monitor_channel_suffixes", "SLACK_MONITOR_CHANNEL_SUFFIXES"
+            )
+        )
+
+    def _slack_monitor_prompt(self) -> str:
+        """Default per-message operating prompt injected for monitored-bot
+        alerts when the channel has no explicit channel_prompts entry."""
+        raw = self.config.extra.get("monitor_prompt")
+        if raw is None:
+            raw = os.getenv("SLACK_MONITOR_PROMPT", "")
+        return str(raw or "").strip()
+
+    async def _slack_channel_name(self, channel_id: str) -> str:
+        """Resolve a channel's name via conversations.info, cached for the
+        adapter lifetime. Returns "" when the lookup fails (failures are NOT
+        cached so a transient API error doesn't permanently blind the
+        monitored-channel matcher)."""
+        cached = self._channel_name_cache.get(channel_id)
+        if cached is not None:
+            return cached
+        try:
+            result = await self._get_client(channel_id).conversations_info(
+                channel=channel_id
+            )
+            name = str((result.get("channel") or {}).get("name") or "")
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(
+                "[Slack] conversations.info failed for %s (monitored-channel "
+                "matcher): %s",
+                channel_id,
+                e,
+            )
+            return ""
+        self._channel_name_cache[channel_id] = name
+        return name
+
+    async def _is_monitored_bot_event(self, event: dict) -> bool:
+        """True when a bot-authored message should be ingested because the
+        posting bot is allowlisted AND the channel name matches a monitored
+        suffix. Only ever True for bot-authored channel messages."""
+        if not (event.get("bot_id") or event.get("subtype") == "bot_message"):
+            return False
+        suffixes = self._slack_monitor_channel_suffixes()
+        if not suffixes:
+            return False
+        bot_ids = self._slack_monitor_bot_ids()
+        bot_names = self._slack_monitor_bot_names()
+        if not bot_ids and not bot_names:
+            return False
+        bot_id = str(event.get("bot_id") or "").strip()
+        profile = event.get("bot_profile") or {}
+        bot_name = str(
+            profile.get("name") or event.get("username") or ""
+        ).strip().lower()
+        matched = bool(bot_id and bot_id in bot_ids) or bool(
+            bot_name and any(n in bot_name for n in bot_names)
+        )
+        if not matched:
+            return False
+        channel_id = str(event.get("channel") or "")
+        # DMs/group DMs never suffix-match; monitored ingestion is a
+        # channel-surface feature only.
+        if not channel_id or channel_id.startswith("D"):
+            return False
+        name = await self._slack_channel_name(channel_id)
+        return bool(name) and name.lower().endswith(suffixes)
+
     def _slack_mention_patterns(self) -> List["re.Pattern"]:
         """Compile optional regex wake-word patterns for channel triggers.
 
@@ -5319,6 +5453,18 @@ def _apply_yaml_config(yaml_cfg: dict, slack_cfg: dict) -> dict | None:
         if isinstance(ac, list):
             ac = ",".join(str(v) for v in ac)
         os.environ["SLACK_ALLOWED_CHANNELS"] = str(ac)
+    # Monitored-bot ingestion (allowlisted bots in suffix-matched channels).
+    for yaml_key, env_key in (
+        ("monitor_bot_ids", "SLACK_MONITOR_BOT_IDS"),
+        ("monitor_bot_names", "SLACK_MONITOR_BOT_NAMES"),
+        ("monitor_channel_suffixes", "SLACK_MONITOR_CHANNEL_SUFFIXES"),
+        ("monitor_prompt", "SLACK_MONITOR_PROMPT"),
+    ):
+        val = slack_cfg.get(yaml_key)
+        if val is not None and not os.getenv(env_key):
+            if isinstance(val, list):
+                val = ",".join(str(v) for v in val)
+            os.environ[env_key] = str(val)
     return None  # all settings flow through env; nothing to merge into extras
 
 
